@@ -30,6 +30,42 @@ document.addEventListener('DOMContentLoaded', function () {
     return getUserRole() === 'admin';
   }
   var supabaseCfg = window.SAMELCO_SUPABASE || {};
+  var defaultTeams = ['Line Crew A', 'Line Crew B', 'Maintenance', 'Inspection'];
+  var availableTeams = defaultTeams.slice();
+
+  function escapeHtml(value) {
+    return String(value == null ? '' : value)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function buildTeamSelectLabelHtml() {
+    var options = '<option value="">Select team</option>' + availableTeams.map(function(t) {
+      return '<option>' + escapeHtml(t) + '</option>';
+    }).join('');
+    return '<label class="map-popup-label">Team: <select class="team-select map-popup-select">' + options + '</select></label>';
+  }
+
+  async function loadTeamsFromSupabase() {
+    if (!supabaseCfg.url || !supabaseCfg.anonKey) return;
+    try {
+      var res = await fetch(supabaseCfg.url + '/rest/v1/teams?select=name&is_active=eq.true&order=name.asc', {
+        headers: {
+          apikey: supabaseCfg.anonKey,
+          Authorization: 'Bearer ' + supabaseCfg.anonKey
+        }
+      });
+      if (!res.ok) return;
+      var rows = await res.json();
+      var names = (Array.isArray(rows) ? rows : [])
+        .map(function(r){ return String((r && r.name) || '').trim(); })
+        .filter(Boolean);
+      if (names.length) availableTeams = names;
+    } catch (_) {}
+  }
 
   async function setReportStatusById(reportId, nextStatus) {
     if (!supabaseCfg.url || !supabaseCfg.anonKey || !supabaseCfg.reportsTable) {
@@ -56,6 +92,53 @@ document.addEventListener('DOMContentLoaded', function () {
       var responseText = '';
       try { responseText = (await res.text()) || ''; } catch (_) {}
       throw new Error('Failed to update report status (HTTP ' + res.status + ')' + (responseText ? ': ' + responseText : ''));
+    }
+  }
+
+  async function setReportAssignedTeamById(reportId, teamName) {
+    if (!supabaseCfg.url || !supabaseCfg.anonKey || !supabaseCfg.reportsTable) {
+      throw new Error('Missing Supabase config');
+    }
+    var normalizedTeam = String(teamName || '').trim();
+    if (!normalizedTeam) {
+      throw new Error('Team name is required');
+    }
+    var rpcOk = false;
+    try {
+      var rpcRes = await fetch(supabaseCfg.url + '/rest/v1/rpc/assign_report_team', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          apikey: supabaseCfg.anonKey,
+          Authorization: 'Bearer ' + supabaseCfg.anonKey
+        },
+        body: JSON.stringify({ p_report_id: Number(reportId), p_team_name: normalizedTeam })
+      });
+      if (rpcRes.ok) rpcOk = true;
+      else {
+        var rpcText = '';
+        try { rpcText = (await rpcRes.text()) || ''; } catch (_) {}
+        if (rpcRes.status !== 404) {
+          throw new Error('Failed to assign team (RPC HTTP ' + rpcRes.status + ')' + (rpcText ? ': ' + rpcText : ''));
+        }
+      }
+    } catch (_) {}
+    if (rpcOk) return;
+    var patchBody = { assigned_team: normalizedTeam, status: 'ontheway', resolved_at: null };
+    var res = await fetch(supabaseCfg.url + '/rest/v1/' + supabaseCfg.reportsTable + '?id=eq.' + encodeURIComponent(reportId), {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        apikey: supabaseCfg.anonKey,
+        Authorization: 'Bearer ' + supabaseCfg.anonKey,
+        Prefer: 'return=representation'
+      },
+      body: JSON.stringify(patchBody)
+    });
+    if (!res.ok) {
+      var responseText = '';
+      try { responseText = (await res.text()) || ''; } catch (_) {}
+      throw new Error('Failed to assign team (HTTP ' + res.status + ')' + (responseText ? ': ' + responseText : ''));
     }
   }
 
@@ -466,6 +549,23 @@ document.addEventListener('DOMContentLoaded', function () {
   var alarmEl = document.getElementById('alarm-audio');
   var alarmPerm = document.getElementById('alarm-permission');
   var enableAlertsBtn = document.getElementById('enable-alerts-btn');
+  var alertsToggle = document.getElementById('sound-alerts-toggle');
+  function primeAlarmAudio() {
+    if (alarmEl && alarmEl.pause) {
+      try { alarmEl.currentTime = 0; alarmEl.play().then(function(){ alarmEl.pause(); }); } catch(e){}
+    }
+  }
+  function setAlertsEnabled(next) {
+    alertsEnabled = !!next;
+    localStorage.setItem('alertsEnabled', alertsEnabled ? '1' : '0');
+    if (alertsToggle) alertsToggle.checked = alertsEnabled;
+    if (alertsEnabled) {
+      if (alarmPerm) alarmPerm.style.display = 'none';
+      primeAlarmAudio();
+    } else {
+      if (alarmPerm) alarmPerm.style.display = 'none';
+    }
+  }
   function initAlarmSource() {
     if (!alarmEl) return;
     var candidates = ['../assest/audio/alarm.mp3', '../assets/audio/alarm.mp3'];
@@ -484,15 +584,15 @@ document.addEventListener('DOMContentLoaded', function () {
     tryNext();
   }
   initAlarmSource();
+  if (alertsToggle) {
+    alertsToggle.checked = alertsEnabled;
+    alertsToggle.addEventListener('change', function() {
+      setAlertsEnabled(!!alertsToggle.checked);
+    });
+  }
   if (enableAlertsBtn) {
     enableAlertsBtn.addEventListener('click', function() {
-      alertsEnabled = true;
-      localStorage.setItem('alertsEnabled', '1');
-      if (alarmPerm) alarmPerm.style.display = 'none';
-      // prime audio by a user gesture
-      if (alarmEl && alarmEl.pause) {
-        try { alarmEl.currentTime = 0; alarmEl.play().then(function(){ alarmEl.pause(); }); } catch(e){}
-      }
+      setAlertsEnabled(true);
     });
   }
   function showEnableBanner() {
@@ -518,31 +618,59 @@ document.addEventListener('DOMContentLoaded', function () {
     } catch(e){}
   }
   var lastNewCount = -1;
+  var lastLatestReportMs = -1;
+  var lastLatestReportId = '';
   var alarmInitialized = false;
   function triggerAlarmIfActive(rows) {
     if (!Array.isArray(rows)) return;
     var counts = { new: 0, pending: 0 };
+    var latestMs = -1;
+    var latestId = '';
     rows.forEach(function(r){
       var n = r.name || 'Unknown';
       if (isResolvedRow(r)) return;
       var b = resolveBarangayForReport(r) || r.barangay || '';
       if (!isDbPendingRow(r) && isBarangayRestored(n, b)) return;
-      var assignedTeam = getAssignedTeam(n);
+      var assignedTeam = getAssignedTeamForRow(r);
       if (assignedTeam) counts.pending += 1;
       else if (isNewComplianceRow(r)) counts.new += 1;
       else counts.pending += 1;
+      var ms = Date.parse(r.createdAt || '');
+      if (isFinite(ms)) {
+        var rid = String(r.id || '');
+        if (ms > latestMs || (ms === latestMs && rid > latestId)) {
+          latestMs = ms;
+          latestId = rid;
+        }
+      }
     });
     var newCount = counts.new;
     if (!alarmInitialized) {
       alarmInitialized = true;
       lastNewCount = newCount;
+      lastLatestReportMs = latestMs;
+      lastLatestReportId = latestId;
       return;
     }
-    if (newCount <= lastNewCount) {
-      lastNewCount = newCount; // update downward silently
+    var shouldAlarm = false;
+    if (newCount > lastNewCount) shouldAlarm = true;
+    if (latestMs > lastLatestReportMs) shouldAlarm = true;
+    if (latestMs === lastLatestReportMs && latestMs >= 0 && latestId && latestId > lastLatestReportId) shouldAlarm = true;
+
+    if (newCount < lastNewCount) lastNewCount = newCount;
+    if (latestMs < lastLatestReportMs) {
+      lastLatestReportMs = latestMs;
+      lastLatestReportId = latestId;
+    }
+    if (!shouldAlarm) {
+      lastNewCount = newCount;
+      lastLatestReportMs = latestMs;
+      lastLatestReportId = latestId;
       return;
     }
     lastNewCount = newCount;
+    lastLatestReportMs = latestMs;
+    lastLatestReportId = latestId;
     if (!alertsEnabled) { showEnableBanner(); return; }
     var played = false;
     if (alarmEl && typeof alarmEl.play === 'function') {
@@ -588,6 +716,9 @@ document.addEventListener('DOMContentLoaded', function () {
   }
   function normalizeAssignedTeam(team) {
     return String(team || '').trim();
+  }
+  function getAssignedTeamForRow(row) {
+    return normalizeAssignedTeam(row && (row.assignedTeam || row.assigned_team));
   }
   function setAssignedTeam(name, team) {
     if (!name) return;
@@ -694,7 +825,7 @@ document.addEventListener('DOMContentLoaded', function () {
   }
   function isNewComplianceRow(r) {
     if (!r || isResolvedRow(r)) return false;
-    return !getAssignedTeam(r.name || '');
+    return !getAssignedTeamForRow(r);
   }
   function isUrgentRow(r) {
     if (!r) return false;
@@ -731,7 +862,7 @@ document.addEventListener('DOMContentLoaded', function () {
     if (!older) return false;
     var b = resolveBarangayForReport(r) || r.barangay || '';
     if (!isDbPendingRow(r) && isBarangayRestored(r.name || '', b)) return false;
-    var assignedTeam = getAssignedTeam(r.name || '');
+    var assignedTeam = getAssignedTeamForRow(r);
     return !assignedTeam;
   }
 
@@ -776,8 +907,8 @@ document.addEventListener('DOMContentLoaded', function () {
           }
         } catch(e){}
         var statusLine = '<div class="map-popup-status" style="color:' + statusColor + ';">Status: ' + statusText + '</div>' + (slaBadge ? ('<div class="map-popup-note">' + slaBadge + '</div>') : '');
-        var teamSel = canManage() ? '<label class="map-popup-label">Team: <select class="team-select map-popup-select"><option value="">Select team</option><option>Line Crew A</option><option>Line Crew B</option><option>Maintenance</option><option>Inspection</option></select></label>' : '';
-        var assigned = getAssignedTeam(m.name);
+        var teamSel = canManage() ? buildTeamSelectLabelHtml() : '';
+        var assigned = getAssignedTeamForRow(problem);
         var manageAssign = canManage() && !isRestored ? '<button type="button" class="pending-assign map-popup-btn map-popup-btn-warning">Set Pending</button>' : '';
         var problemLocation = getReportLocationText(problem);
         var routeHref = buildRouteHref(problem);
@@ -817,7 +948,7 @@ document.addEventListener('DOMContentLoaded', function () {
           }
         }
         if (teamSelectEl) {
-          var assignedTeam = getAssignedTeam(m.name);
+          var assignedTeam = getAssignedTeamForRow(problem);
           if (assignedTeam) teamSelectEl.value = assignedTeam;
         }
         if (container && container.getAttribute('data-popup-actions-bound') !== '1') {
@@ -846,9 +977,8 @@ document.addEventListener('DOMContentLoaded', function () {
                 t = 'Line Crew A';
                 teamSelectEl.value = t;
               }
-              setAssignedTeam(m.name, t);
               if (problem && problem.id) {
-                try { await setReportStatusById(problem.id, 'ontheway'); } catch (err) {
+                try { await setReportAssignedTeamById(problem.id, t); } catch (err) {
                   console.error(err);
                   alert(buildStatusUpdateErrorMessage(err));
                   return;
@@ -856,13 +986,7 @@ document.addEventListener('DOMContentLoaded', function () {
               }
               clearRouteLine();
               drawRouteFromAdminTo(Number(problem.latitude || m.lat), Number(problem.longitude || m.lng));
-              if (window._dashboardLocations) {
-                renderMunicipalityMarkers(window._dashboardLocations);
-                renderReportMarkers(window._dashboardLocations);
-                updateSidebarBadges(window._dashboardLocations);
-                updateBarangayHighlights(window._dashboardLocations);
-                rebuildActiveNotifications(window._dashboardLocations);
-              }
+              loadReportsFromSupabase();
               return;
             }
             if (tgt.classList.contains('show-route-map')) {
@@ -1025,7 +1149,8 @@ document.addEventListener('DOMContentLoaded', function () {
       queueNumber: Number(row.queue_number || row.queueNumber || NaN),
       createdAt: row.created_at || row.createdAt || row.created || '',
       status: row.status || 'pending',
-      isUrgent: isUrgentRow(row)
+      isUrgent: isUrgentRow(row),
+      assignedTeam: row.assigned_team || row.assignedTeam || ''
     };
   }
 
@@ -1038,6 +1163,7 @@ document.addEventListener('DOMContentLoaded', function () {
   var notifBranchSel = document.getElementById('notif-branch-filter');
   var notifMuniSel = document.getElementById('notif-muni-filter');
   var notifBranchPills = document.getElementById('notif-branch-pills');
+  var clearAllBtn = document.getElementById('notif-clear-all');
   // populate municipalities into notif muni filter
   if (notifMuniSel && Array.isArray(municipalities)) {
     var existing = Array.from(notifMuniSel.options).map(function(o){ return o.value; });
@@ -1105,6 +1231,16 @@ document.addEventListener('DOMContentLoaded', function () {
       initBtn.classList.add('is-active');
     }
   }
+  function getReadNotifIds() {
+    try {
+      var raw = localStorage.getItem('readNotifIds');
+      var arr = raw ? JSON.parse(raw) : [];
+      return Array.isArray(arr) ? arr : [];
+    } catch (e) { return []; }
+  }
+  function setReadNotifIds(ids) {
+    try { localStorage.setItem('readNotifIds', JSON.stringify(Array.from(new Set(ids)).slice(-4000))); } catch(e){}
+  }
   function toggleNotif(open) {
     if (!notifDropdown || !notifBtn) return;
     var isOpen = typeof open === 'boolean' ? open : !notifDropdown.classList.contains('is-open');
@@ -1114,6 +1250,19 @@ document.addEventListener('DOMContentLoaded', function () {
   if (notifBtn) {
     notifBtn.addEventListener('click', function(e){ e.stopPropagation(); toggleNotif(); });
     document.addEventListener('click', function(){ toggleNotif(false); });
+  }
+  if (clearAllBtn) {
+    clearAllBtn.addEventListener('click', function(e){
+      e.preventDefault();
+      var read = getReadNotifIds();
+      (window._lastNewRows || []).forEach(function(r){
+        var id = String(r.id);
+        if (read.indexOf(id) === -1) read.push(id);
+      });
+      setReadNotifIds(read);
+      setActiveNotifIds([]);
+      rebuildActiveNotifications(window._dashboardLocations || []);
+    });
   }
   function getActiveNotifIds() {
     try {
@@ -1135,6 +1284,8 @@ document.addEventListener('DOMContentLoaded', function () {
       if (isPinHidden(n, b, r.id)) return false;
       return isNewComplianceRow(r);
     });
+    var readIds = getReadNotifIds();
+    eligible = eligible.filter(function(r){ return readIds.indexOf(String(r.id)) === -1; });
     var idToRow = {};
     eligible.forEach(function(r){ idToRow[String(r.id)] = r; });
     var ids = getActiveNotifIds();
@@ -1281,6 +1432,22 @@ document.addEventListener('DOMContentLoaded', function () {
       }
       rightCol.appendChild(timeEl);
       rightCol.appendChild(viewBtn);
+      var dismissBtn = document.createElement('button');
+      dismissBtn.type = 'button';
+      dismissBtn.className = 'notif-dismiss-btn';
+      dismissBtn.textContent = 'Dismiss';
+      dismissBtn.addEventListener('click', function(ev){
+        ev.preventDefault();
+        ev.stopPropagation();
+        var read = getReadNotifIds();
+        var id = String(r.id);
+        if (read.indexOf(id) === -1) read.push(id);
+        setReadNotifIds(read);
+        var active = getActiveNotifIds().filter(function(x){ return String(x) !== id; });
+        setActiveNotifIds(active);
+        rebuildActiveNotifications(window._dashboardLocations || []);
+      });
+      rightCol.appendChild(dismissBtn);
       div.appendChild(leftCol);
       div.appendChild(rightCol);
       div.addEventListener('click', function(ev){
@@ -1344,7 +1511,7 @@ document.addEventListener('DOMContentLoaded', function () {
       }
       var isRestored = isResolvedRow(r);
       var statusKey = getStatusKey(r);
-      var assignedTeam = getAssignedTeam(r.name);
+      var assignedTeam = getAssignedTeamForRow(r);
       var iconForRow = isRestored ? restoredIcon : (statusKey === 'ontheway' ? pendingIcon : newIcon);
       if (isParanasRow) iconForRow = restoredIcon;
       var marker = L.marker([lat, lng], { icon: iconForRow }).addTo(reportMarkersLayer);
@@ -1372,7 +1539,7 @@ document.addEventListener('DOMContentLoaded', function () {
           }
         } catch(e){}
       }
-      var teamSelRow = (isRestored || !canManage()) ? '' : '<label class="map-popup-label">Team: <select class="team-select map-popup-select"><option value=\"\">Select team</option><option>Line Crew A</option><option>Line Crew B</option><option>Maintenance</option><option>Inspection</option></select></label><button type=\"button\" class=\"pending-assign map-popup-btn map-popup-btn-warning\">Set Pending</button>';
+      var teamSelRow = (isRestored || !canManage()) ? '' : (buildTeamSelectLabelHtml() + '<button type="button" class="pending-assign map-popup-btn map-popup-btn-warning">Set Pending</button>');
       var resolveToggleClass = isRestored ? 'map-popup-btn-warning' : 'map-popup-btn-success';
       var resolveToggleRow = canManage() ? ('<button type="button" class="resolve-toggle-row map-popup-btn ' + resolveToggleClass + '">' + (isRestored ? 'Mark as Pending' : 'Mark as Resolved') + '</button>') : '';
       var assignedRow = assignedTeam;
@@ -1411,7 +1578,7 @@ document.addEventListener('DOMContentLoaded', function () {
         }
         var teamSelectEl = container.querySelector('.team-select');
         if (teamSelectEl) {
-          var assignedTeam = getAssignedTeam(r.name);
+          var assignedTeam = getAssignedTeamForRow(r);
           if (assignedTeam) teamSelectEl.value = assignedTeam;
         }
         if (container && container.getAttribute('data-popup-actions-bound') !== '1') {
@@ -1440,19 +1607,14 @@ document.addEventListener('DOMContentLoaded', function () {
                 t = 'Line Crew A';
                 teamSelectEl.value = t;
               }
-              setAssignedTeam(r.name, t);
-              try { await setReportStatusById(r.id, 'ontheway'); } catch (err) {
+              try { await setReportAssignedTeamById(r.id, t); } catch (err) {
                 console.error(err);
                 alert(buildStatusUpdateErrorMessage(err));
                 return;
               }
               clearRouteLine();
               drawRouteFromAdminTo(lat, lng);
-              if (window._dashboardLocations) {
-                renderMunicipalityMarkers(window._dashboardLocations);
-                renderReportMarkers(window._dashboardLocations);
-                rebuildActiveNotifications(window._dashboardLocations);
-              }
+              loadReportsFromSupabase();
               return;
             }
             if (tgt.classList.contains('hide-pin')) {
@@ -1617,8 +1779,10 @@ document.addEventListener('DOMContentLoaded', function () {
   localStorage.setItem('problemLocations', JSON.stringify([]));
   renderMunicipalityMarkers([]);
   window.map = map;
-  loadReportsFromSupabase();
-  setInterval(function(){ loadReportsFromSupabase(); }, 30000);
+  loadTeamsFromSupabase().finally(function() {
+    loadReportsFromSupabase();
+    setInterval(function(){ loadReportsFromSupabase(); }, 30000);
+  });
 
   function updateSidebarBadges(rows) {
     var list = document.getElementById('municipalities-sidebar-list');
@@ -1632,7 +1796,7 @@ document.addEventListener('DOMContentLoaded', function () {
       if (!isDbPendingRow(r) && isBarangayRestored(n, bCand)) return;
       if (!byNameNew[n]) byNameNew[n] = 0;
       if (!byNamePending[n]) byNamePending[n] = 0;
-      var assignedTeam = getAssignedTeam(n);
+      var assignedTeam = getAssignedTeamForRow(r);
       if (assignedTeam) byNamePending[n] += 1;
       else if (isNewComplianceRow(r)) byNameNew[n] += 1;
       else byNamePending[n] += 1;
@@ -1728,7 +1892,6 @@ document.addEventListener('DOMContentLoaded', function () {
         if (isResolvedRow(r)) return;
         var b = resolveBarangayForReport(r) || r.barangay || '';
         if (!isDbPendingRow(r) && isBarangayRestored(m, b)) return;
-        var assignedTeam = getAssignedTeam(m);
         if (isNewComplianceRow(r)) newRows.push(r);
       });
       var sortedAll = newRows.slice().sort(function(a,b){
@@ -1769,13 +1932,19 @@ document.addEventListener('DOMContentLoaded', function () {
     window._queueOrderByMunicipality = orderByMunicipality;
     var newByMunicipality = {};
     var pendingByMunicipality = {};
+    var assignedByBrgyKey = {};
     rows.forEach(function(r) {
       var m = r.name || 'Unknown';
       if (isResolvedRow(r)) return;
       var b = resolveBarangayForReport(r) || r.barangay || '';
       if (!isDbPendingRow(r) && isBarangayRestored(m, b)) return;
-      var assignedTeam = getAssignedTeam(m);
       var statusIsNew = isNewComplianceRow(r);
+      var assignedTeam = getAssignedTeamForRow(r);
+      var brgyKey = (m || '').toLowerCase() + '|' + normalizeBarangayName(b);
+      if (assignedTeam) {
+        if (assignedByBrgyKey[brgyKey] && assignedByBrgyKey[brgyKey] !== assignedTeam) assignedByBrgyKey[brgyKey] = 'Multiple';
+        else assignedByBrgyKey[brgyKey] = assignedTeam;
+      }
       if (statusIsNew) {
         if (!newByMunicipality[m]) newByMunicipality[m] = new Set();
         newByMunicipality[m].add(normalizeBarangayName(b));
@@ -1843,7 +2012,7 @@ document.addEventListener('DOMContentLoaded', function () {
           badgeP.textContent = 'Pending';
           bItem.appendChild(badgeP);
           // Show assignment team beside Pending
-          var teamNow = getAssignedTeam(mName) || '';
+          var teamNow = assignedByBrgyKey[(mName || '').toLowerCase() + '|' + label] || '';
           var chip = document.createElement('span');
           chip.className = 'assignment-chip';
           chip.textContent = 'Assigned: ' + (teamNow || 'Unassigned');

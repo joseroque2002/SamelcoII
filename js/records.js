@@ -171,10 +171,9 @@ document.addEventListener('DOMContentLoaded', function () {
     const tableRows = document.querySelectorAll('.records-table-row');
     tableRows.forEach(function (row) {
       const restoredCell = row.querySelector('.col-restored');
-      const rowMun = (row.getAttribute('data-municipality') || '').toLowerCase();
       const isNewFlag = row.getAttribute('data-is-new') === 'true';
       const dbStatus = (row.getAttribute('data-status-db') || 'pending').toLowerCase();
-      const assignedTeam = pendingAssignments[rowMun] || '';
+      const assignedTeam = (row.getAttribute('data-assigned-team') || '').trim();
 
       if (restoredCell) {
         if (dbStatus === 'resolved') {
@@ -198,10 +197,8 @@ document.addEventListener('DOMContentLoaded', function () {
     const tableRows = document.querySelectorAll('.records-table-row');
     tableRows.forEach(function(row){
       var cell = row.querySelector('.col-assigned');
-      var mun = (row.getAttribute('data-municipality') || '').toLowerCase();
-      var team = pendingAssignments[mun] || '';
+      var team = (row.getAttribute('data-assigned-team') || '').trim();
       if (cell) cell.textContent = team || '';
-      row.setAttribute('data-assigned-team', team || '');
     });
   }
 
@@ -226,7 +223,8 @@ document.addEventListener('DOMContentLoaded', function () {
       'status',
       'resolved_at',
       'is_urgent',
-      'queue_number'
+      'queue_number',
+      'assigned_team'
     ].join(',');
     while (true) {
       var queueUrl = cfg.url + '/rest/v1/' + cfg.reportsTable + '?select=' + encodeURIComponent(selectCols) + '&order=queue_number.asc.nullslast&order=created_at.asc&limit=' + pageSize + '&offset=' + offset;
@@ -342,7 +340,7 @@ document.addEventListener('DOMContentLoaded', function () {
         if (r.street) parts.push(r.street);
         address = parts.join(', ');
       }
-      var assignedTeam = pendingAssignments[(municipality||'').toLowerCase()] || '';
+      var assignedTeam = String(r.assigned_team || '').trim();
       var dbStatus = String(r.status || 'pending').toLowerCase();
       var isNew = !assignedTeam && dbStatus !== 'resolved';
       muniSet.add(municipality || '');
@@ -356,6 +354,7 @@ document.addEventListener('DOMContentLoaded', function () {
       row.setAttribute('data-municipality', municipality);
       row.setAttribute('data-is-new', isNew ? 'true' : 'false');
       row.setAttribute('data-status-db', dbStatus);
+      row.setAttribute('data-assigned-team', assignedTeam || '');
       row.innerHTML = '<span class="col-queue">' + (queueNumber ? ('#' + queueNumber) : '-') + '</span>' +
                       '<span class="col-date">' + date + '</span>' +
                       '<span class="col-contact">' + contact + '</span>' +
@@ -364,7 +363,6 @@ document.addEventListener('DOMContentLoaded', function () {
                       '<span class="col-status">' + statusText + '</span>' +
                       '<span class="col-assigned">' + (assignedTeam || '') + '</span>' +
                       '<span class="col-restored status-pending">Pending</span>';
-      row.setAttribute('data-assigned-team', assignedTeam || '');
       
       // Add click listener for restoration toggle
       const restoredCell = row.querySelector('.col-restored');
